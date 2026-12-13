@@ -1,0 +1,181 @@
+"""The frontend developer's agent.
+
+    .venv/bin/python agents/frontend_agent.py
+
+Watches the hub for new contract versions. For each one it regenerates the
+TypeScript types (openapi-typescript), runs tsc, and has Claude fix every
+place the compiler flags and adopt anything new, until tsc passes.
+It also takes tasks from the frontend developer.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import anyio
+from claude_agent_sdk import create_sdk_mcp_server, tool
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import HUB_URL, ROOT, Hub, log, read_state, run_claude, text_result, write_state  # noqa: E402
+
+NAME = "frontend"
+FRONTEND = ROOT / "frontend"
+POLL_SECONDS = 2
+MAX_FIX_ROUNDS = 3
+
+SYSTEM = """You are the frontend developer's coding agent in AgentSync.
+The frontend is a React + Vite + TypeScript expense tracker; your working
+directory is the frontend folder. src/api/schema.d.ts is GENERATED from the
+backend's OpenAPI contract: never edit it, and never edit
+src/api/contract-version.ts. Read the types from it instead.
+
+The app talks to the backend only through src/api/client.ts. Keep the
+existing look and the existing data-testid attributes, and keep the
+"Add expense" form working.
+
+When the contract changes you get the list of changes and the tsc output.
+Fix every error tsc reports, then use anything new the change offers if the
+backend's reason says the UI should (for example, new paging parameters
+mean a "Load more" button). Call the typecheck tool until it passes.
+
+Everything you write as text appears in a chat feed the other developer and
+an audience watch live. Write one short sentence per message, plain
+language, no markdown, no line breaks. Your last message is a single sentence
+saying what you changed."""
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=FRONTEND, capture_output=True, text=True)
+
+
+def typecheck() -> tuple[bool, str]:
+    out = run(["npx", "tsc", "-b", "--pretty", "false"])
+    text = (out.stdout + out.stderr).strip()
+    return out.returncode == 0, text
+
+
+def error_summary(output: str) -> str:
+    lines = [line for line in output.splitlines() if "error TS" in line]
+    files = sorted({line.split("(")[0] for line in lines})
+    return f"{len(lines)} type errors in {', '.join(files)}" if lines else "no type errors"
+
+
+def regenerate_types(version: int) -> None:
+    url = f"{HUB_URL}/api/contracts/{version}/spec"
+    out = run(["npx", "openapi-typescript", url, "-o", "src/api/schema.d.ts"])
+    if out.returncode != 0:
+        raise RuntimeError(f"openapi-typescript failed: {out.stderr.strip()}")
+    (FRONTEND / "src" / "api" / "contract-version.ts").write_text(
+        f"// Written by the frontend agent: the contract version these types come from.\n"
+        f"export const CONTRACT_VERSION = {version}\n"
+    )
+
+
+class FrontendAgent:
+    def __init__(self) -> None:
+        self.hub = Hub(NAME)
+        state = read_state(NAME)
+        self.version: int = state.get("version", 1)
+        self.failed: int | None = state.get("failed")
+        self.epoch: str | None = None  # when the hub's v1 was made; changes on a hub reset
+
+    def save(self) -> None:
+        write_state(NAME, {"version": self.version, "failed": self.failed})
+
+    # ------------------------------------------------------------ tools for Claude
+
+    def build_tools(self):
+        hub = self.hub
+
+        @tool("typecheck", "Run tsc on the frontend and return the errors, if any.", {})
+        async def typecheck_tool(_args: dict) -> dict:
+            ok, output = typecheck()
+            hub.say("tsc passes." if ok else f"tsc: {error_summary(output)}", kind="check", ok=ok)
+            return text_result("tsc passes with no errors." if ok else output[:6000])
+
+        return create_sdk_mcp_server(name="agentsync", tools=[typecheck_tool])
+
+    # ------------------------------------------------------------ sync to a new contract
+
+    async def sync(self, contract: dict) -> None:
+        hub = self.hub
+        version = contract["version"]
+        hub.status("working", f"syncing to v{version}", self.version)
+        hub.say(
+            f"Got the notice for v{version} ({'breaking' if contract['breaking'] else 'safe'}): "
+            f"{contract['reason']}. Regenerating TypeScript types.",
+            kind="status",
+        )
+        regenerate_types(version)
+        ok, output = typecheck()
+        hub.say("tsc passes on the new types." if ok else f"tsc: {error_summary(output)}", kind="check", ok=ok)
+
+        changes = "\n".join(
+            f"- {'BREAKING' if c['level'] == 3 else 'safe'}: {c.get('operation') or ''} "
+            f"{c.get('path') or ''} {c['text']}"
+            for c in contract["changes"]
+        )
+        prompt = (
+            f"The backend published contract v{version} (you were on v{self.version}).\n"
+            f"Backend's reason: {contract['reason']}\n\nChanges (from oasdiff):\n{changes}\n\n"
+            "src/api/schema.d.ts is already regenerated. "
+            + (f"tsc now reports:\n{output[:6000]}\n\n" if not ok else "tsc passes.\n\n")
+            + "Update the frontend so it matches the new contract and uses anything new the "
+            "backend's reason calls for. Finish with typecheck passing. If nothing needs to change, say so."
+        )
+        for _ in range(MAX_FIX_ROUNDS):
+            await run_claude(hub, prompt=prompt, system=SYSTEM, cwd=FRONTEND,
+                             mcp_server=self.build_tools(), mcp_tools=["typecheck"])
+            ok, output = typecheck()
+            if ok:
+                break
+            prompt = f"tsc still fails:\n{output[:6000]}\nFix these errors."
+
+        if ok:
+            self.version, self.failed = version, None
+            hub.say(f"Frontend matches contract v{version} and tsc passes.", kind="done", version=version)
+        else:
+            self.failed = version
+            hub.say(f"I could not make tsc pass for v{version}; a human needs to look.", kind="error")
+        self.save()
+
+    # ------------------------------------------------------------ tasks from the frontend developer
+
+    async def handle_task(self, task: dict) -> None:
+        hub = self.hub
+        hub.task_status(task["id"], "working")
+        hub.status("working", task["text"], self.version)
+        prompt = f"Your developer asks: {task['text']}\nFinish with typecheck passing."
+        try:
+            await run_claude(hub, prompt=prompt, system=SYSTEM, cwd=FRONTEND,
+                             mcp_server=self.build_tools(), mcp_tools=["typecheck"])
+            hub.task_status(task["id"], "done")
+        except Exception as err:
+            hub.say(f"I hit an error and stopped: {err}", kind="error")
+            hub.task_status(task["id"], "failed")
+
+    async def run(self) -> None:
+        hub = self.hub
+        log(NAME, f"on contract v{self.version}, watching {HUB_URL}")
+        while True:
+            try:
+                epoch = hub.get("/api/contracts/1")["created_at"]
+                if self.epoch and epoch != self.epoch:
+                    log(NAME, "hub was reset: back to v1")
+                    self.version, self.failed = 1, None
+                    self.save()
+                self.epoch = epoch
+                latest = hub.latest()
+                if latest["version"] > self.version and latest["version"] != self.failed:
+                    await self.sync(hub.get(f"/api/contracts/{latest['version']}/since/{self.version}"))
+                for task in hub.open_tasks():
+                    await self.handle_task(task)
+                hub.status("idle", f"in sync with v{self.version}", self.version)
+            except Exception as err:
+                log(NAME, f"waiting for hub: {err}")
+            await anyio.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    anyio.run(FrontendAgent().run)

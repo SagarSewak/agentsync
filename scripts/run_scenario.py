@@ -1,0 +1,104 @@
+"""Run a demo scenario end to end and check it with its Playwright test.
+
+    .venv/bin/python scripts/run_scenario.py 1          # reset, run scenario 1, test
+    .venv/bin/python scripts/run_scenario.py 1 --no-reset
+
+Needs ./dev.sh running (app, hub and both agents).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from scenarios import SCENARIOS  # noqa: E402
+
+HUB = httpx.Client(base_url="http://localhost:8100", timeout=30)
+RESULTS = ROOT / ".logs" / "results.jsonl"
+
+
+def reset() -> None:
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "demo.py"), "reset"], check=True)
+    time.sleep(4)  # let uvicorn reload and Vite pick up the restored files
+
+
+def wait_until_settled(timeout: float) -> str:
+    """Wait for every agent task to finish and the frontend to catch up."""
+    start = time.time()
+    quiet_since = None
+    while time.time() - start < timeout:
+        tasks = HUB.get("/api/tasks").json()
+        busy_tasks = [t for t in tasks if t["status"] in ("open", "working")]
+        pending = [p for p in HUB.get("/api/proposals").json() if p["status"] == "pending"]
+        res = HUB.get("/api/requests")
+        requests = [r for r in res.json() if r["status"] in ("pending", "approved")] if res.status_code == 200 else []
+        latest = HUB.get("/api/contracts/latest").json()["version"]
+        agents = {a["name"]: a for a in HUB.get("/api/agents").json()}
+        front = agents.get("frontend", {})
+        synced = front.get("version") == latest and front.get("state") == "idle"
+        messages = HUB.get("/api/messages").json()
+        gave_up = any(m["kind"] == "error" for m in messages)
+        if gave_up:
+            return "agent error"
+        if not busy_tasks and not pending and not requests and synced:
+            quiet_since = quiet_since or time.time()
+            if time.time() - quiet_since > 5:  # nothing new for 5 s: settled
+                return "settled"
+        else:
+            quiet_since = None
+        time.sleep(2)
+    return "timeout"
+
+
+def run_test(number: int) -> bool:
+    out = subprocess.run(
+        ["npx", "playwright", "test", f"tests/scenario{number}.spec.ts"],
+        cwd=ROOT / "e2e", capture_output=True, text=True,
+    )
+    print(out.stdout[-2500:])
+    return out.returncode == 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("scenario", type=int, choices=sorted(SCENARIOS))
+    parser.add_argument("--no-reset", action="store_true")
+    parser.add_argument("--timeout", type=float, default=900)
+    parser.add_argument("--mode", default="agentsync", help="label stored with the result")
+    args = parser.parse_args()
+
+    scenario = SCENARIOS[args.scenario]
+    if not args.no_reset:
+        print("Resetting code and hub to the baseline...")
+        reset()
+    started = time.time()
+    print(f"Scenario {args.scenario}: {scenario['title']}")
+    for task in scenario["tasks"]:
+        HUB.post("/api/tasks", json=task)
+        print(f"  task -> {task['agent']} agent: {task['text']}")
+    status = wait_until_settled(args.timeout)
+    seconds = round(time.time() - started)
+    print(f"Agents finished: {status} after {seconds}s. Running the browser test...")
+    passed = run_test(args.scenario)
+    print(f"Scenario {args.scenario}: {'PASS' if passed else 'FAIL'}")
+
+    RESULTS.parent.mkdir(exist_ok=True)
+    with RESULTS.open("a") as f:
+        f.write(json.dumps({
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "scenario": args.scenario, "mode": args.mode, "passed": passed,
+            "agents": status, "seconds": seconds,
+        }) + "\n")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

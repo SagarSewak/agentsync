@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Start every service for the demo. Ctrl+C stops them all.
+#   ./dev.sh              app, hub, dashboard and both agents
+#   ./dev.sh --no-agents  everything except the agents
 set -uo pipefail
 cd "$(dirname "$0")"
 mkdir -p .logs
@@ -16,6 +18,11 @@ start backend  backend  ../.venv/bin/uvicorn main:app --reload --port 8000
 start frontend frontend npm run dev
 start hub      hub      ../.venv/bin/uvicorn app:app --reload --port 8100
 start dashboard hub/dashboard npm run dev
+if [ "${1:-}" != "--no-agents" ]; then
+  sleep 2  # let the hub come up first
+  start backend-agent  . .venv/bin/python agents/backend_agent.py
+  start frontend-agent . .venv/bin/python agents/frontend_agent.py
+fi
 
 echo
 echo "Expense app:  http://localhost:5173"

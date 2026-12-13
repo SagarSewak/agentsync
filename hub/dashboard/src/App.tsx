@@ -1,8 +1,18 @@
 import { useEffect, useState } from 'react'
 import { getJSON, timeAgo, type Change, type Contract, type ContractSummary } from './api'
+import { Feed, type Preset } from './Feed'
 import { JsonDiff } from './JsonDiff'
 
 const POLL_MS = 1500
+
+// One-click tasks for the live demo, so nobody has to type on stage.
+const PRESETS: Preset[] = [
+  {
+    agent: 'backend',
+    label: 'Scenario 1: rename amount',
+    text: 'Rename the expense field amount to amount_inr so the currency is explicit.',
+  },
+]
 
 function usePoll<T>(path: string, initial: T): T {
   const [data, setData] = useState<T>(initial)
@@ -161,6 +171,7 @@ export default function App() {
       <div className="columns">
         <Timeline versions={versions} selected={selected} onSelect={setSelected} />
         {selected !== null ? <VersionDetail key={selected} version={selected} /> : <section className="detail" />}
+        <Feed presets={PRESETS} />
       </div>
     </div>
   )

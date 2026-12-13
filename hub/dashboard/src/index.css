@@ -35,7 +35,7 @@ button { font: inherit; }
 .live.on { color: #75e0a7; }
 .live.on::before { background: #32d583; box-shadow: 0 0 0 3px rgba(50, 213, 131, 0.25); }
 
-.columns { flex: 1; display: grid; grid-template-columns: 300px minmax(0, 1fr) auto; gap: 18px; padding: 18px 24px; align-items: start; }
+.columns { flex: 1; display: grid; grid-template-columns: 270px minmax(0, 1fr) 430px; gap: 18px; padding: 18px 24px; align-items: start; }
 
 /* Timeline */
 .timeline h2, .feed h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin: 4px 0 12px; }
@@ -101,3 +101,48 @@ button.link { background: none; border: 0; color: var(--accent); cursor: pointer
 .json-diff tr.del { background: var(--red-bg); }
 .json-diff tr.del .sign, .json-diff tr.del .code { color: var(--red); }
 .json-diff tr.gap td { background: #f2f4f7; color: var(--muted); font-family: inherit; font-size: 12px; padding: 3px 12px; }
+
+/* Agent chat feed */
+.feed {
+  position: sticky; top: 18px; height: calc(100vh - 90px); display: flex; flex-direction: column;
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 14px 12px;
+}
+.feed h2 { margin-top: 0; }
+.agents { display: grid; gap: 6px; margin-bottom: 10px; }
+.agent-chip { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 6px 10px; border-radius: 8px; background: #f9fafb; border: 1px solid var(--line); }
+.agent-chip span:last-child { color: var(--muted); margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.agent-chip .led { width: 9px; height: 9px; border-radius: 50%; background: #98a2b3; flex: none; }
+.agent-chip.idle .led { background: #32d583; }
+.agent-chip.working .led { background: #f79009; animation: pulse 1s infinite; }
+@keyframes pulse { 50% { opacity: 0.3; } }
+.messages { list-style: none; margin: 0; padding: 4px 2px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.messages .empty { color: var(--muted); font-size: 14px; text-align: center; margin-top: 40px; }
+.msg { display: flex; flex-direction: column; max-width: 88%; animation: pop 0.25s ease-out; }
+@keyframes pop { from { opacity: 0; transform: translateY(6px); } }
+.msg.left { align-self: flex-start; }
+.msg.right { align-self: flex-end; align-items: flex-end; }
+.msg.center { align-self: center; max-width: 96%; }
+.msg .who { font-size: 11px; color: var(--muted); margin: 0 4px 2px; font-weight: 600; }
+.msg .time { font-weight: 400; }
+.bubble { padding: 8px 12px; border-radius: 14px; font-size: 14px; line-height: 1.4; white-space: pre-wrap; }
+.msg.backend .bubble { background: #eaf1ff; border-bottom-left-radius: 4px; }
+.msg.frontend .bubble { background: #f1ebff; border-bottom-right-radius: 4px; }
+.msg.human .bubble { background: var(--text); color: #fff; }
+.msg.human code { color: #fff; }
+.msg.done .bubble { background: var(--green-bg); color: var(--green); border: 1px solid var(--green-line); font-weight: 600; }
+.msg.error .bubble { background: var(--red-bg); color: var(--red); border: 1px solid var(--red-line); font-weight: 600; }
+.msg.check-bad .bubble { background: var(--red-bg); color: var(--red); border: 1px solid var(--red-line); }
+.msg.check-good .bubble { background: var(--green-bg); color: var(--green); border: 1px solid var(--green-line); }
+.action-line { font-size: 12px; color: var(--muted); padding: 0 6px; }
+.action-line::before { content: '› '; }
+.hub-note { display: block; font-size: 13px; font-weight: 600; padding: 7px 12px; border-radius: 10px; text-align: center; }
+.msg.center.red .hub-note { background: var(--red); color: #fff; }
+.msg.center.green .hub-note { background: var(--green); color: #fff; }
+.msg.center.amber .hub-note { background: #f79009; color: #fff; }
+.presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.preset { background: #fff; color: var(--accent); border: 1px solid var(--line); border-radius: 999px; padding: 5px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.preset:hover { border-color: var(--accent); }
+.composer { display: flex; gap: 6px; margin-top: 8px; }
+.composer select, .composer input { font: inherit; font-size: 13px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.composer input { flex: 1; min-width: 0; }
+.composer button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }

@@ -9,13 +9,20 @@ The demo app is a small expense tracker: a FastAPI backend and a React
 backend/    FastAPI expense API (GET/POST /expenses)
 frontend/   React + Vite + TypeScript app; types generated from the contract
 hub/        sync hub (FastAPI + SQLite), oasdiff check, dashboard/ (React)
-e2e/        Playwright browser tests
-scripts/    demo helpers
+agents/     backend and frontend coding agents (Claude Agent SDK)
+e2e/        Playwright browser tests, one per scenario
+scripts/    demo helpers and the scenario runner
+demo/       baseline copy of the code, restored by `scripts/demo.py reset`
 ```
 
 ## Setup (once)
 
 Needs Python 3.12+, Node 20+ and oasdiff (`brew install oasdiff`).
+The agents use the Claude Agent SDK, which signs in through Claude Code
+(`claude` must be installed and logged in) or `ANTHROPIC_API_KEY`.
+Set `AGENTSYNC_MODEL` (default `claude-opus-5-5`) and `AGENTSYNC_EFFORT`
+(default `medium`) to change the model; one run of scenario 1 costs about
+$4.50 on Opus 5.5.
 
 ```bash
 ./setup.sh
@@ -61,3 +68,29 @@ of the contract. To make a change by hand:
 The hub (`hub/app.py`, port 8100) stores every version in `hub/hub.db`.
 A proposal names the version it is based on; if the contract has moved on
 since, the hub answers 409 and the proposer must re-base.
+
+### stage-3: agents on, chat feed, the broken screen fixes itself (scenario 1)
+
+```bash
+./dev.sh                                   # now also starts both agents
+```
+
+Put the app (http://localhost:5173) and the dashboard (http://localhost:5174)
+side by side and click **Scenario 1: rename amount** in the dashboard's chat
+panel (or type any task for either agent). What happens:
+
+1. The backend agent edits `backend/main.py`, runs the oasdiff check and
+   proposes the new contract. The app turns red because the backend changed.
+2. The hub publishes v2 with a red "breaking" badge and notifies the frontend.
+3. The frontend agent regenerates `src/api/schema.d.ts` with
+   openapi-typescript, runs tsc (3 errors), fixes `App.tsx` until tsc passes,
+   and the app repairs itself through Vite's hot reload.
+
+Run it unattended and check it with the browser test:
+
+```bash
+.venv/bin/python scripts/run_scenario.py 1   # resets, runs, then Playwright
+.venv/bin/python scripts/demo.py reset       # code and hub back to the baseline
+```
+
+`./dev.sh --no-agents` runs stage 1 and 2 behaviour on this tag.

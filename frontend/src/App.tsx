@@ -1,6 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { createExpense, listExpenses, type Expense } from './api/client'
+import { CONTRACT_VERSION } from './api/contract-version'
 import { formatRupees } from './format'
+
+// Re-read the list every few seconds so a backend change shows up live.
+const REFRESH_MS = 3000
 
 export default function App() {
   const [expenses, setExpenses] = useState<Expense[]>([])
@@ -9,7 +13,16 @@ export default function App() {
   const [amount, setAmount] = useState('')
 
   useEffect(() => {
-    listExpenses().then(setExpenses).catch((e: Error) => setLoadError(e.message))
+    const load = () =>
+      listExpenses()
+        .then((list) => {
+          setExpenses(list)
+          setLoadError(null)
+        })
+        .catch((e: Error) => setLoadError(e.message))
+    load()
+    const id = setInterval(load, REFRESH_MS)
+    return () => clearInterval(id)
   }, [])
 
   async function onSubmit(event: FormEvent) {
@@ -70,6 +83,10 @@ export default function App() {
         />
         <button type="submit">Add expense</button>
       </form>
+
+      <footer className="contract" data-testid="contract-version">
+        Built against contract v{CONTRACT_VERSION}
+      </footer>
     </main>
   )
 }

@@ -38,3 +38,4 @@ button.secondary { background: #fff; color: var(--accent); border: 1px solid var
 }
 .crash h2 { margin-top: 0; }
 .crash pre { white-space: pre-wrap; background: #fff; padding: 12px; border-radius: 8px; color: var(--text); }
+.contract { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: right; }

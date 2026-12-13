@@ -3,10 +3,12 @@
     python scripts/demo.py rename    # backend: amount -> amount_inr
     python scripts/demo.py restore   # backend: amount_inr -> amount
     python scripts/demo.py seed      # hub: v2..v4 to click through (backend is left as it was)
-    python scripts/demo.py reset     # backend restored and hub back to only v1
+    python scripts/demo.py reset     # code back to demo/baseline, hub back to only v1
+    python scripts/demo.py snapshot  # save the current code as demo/baseline
 """
 import json
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -16,6 +18,9 @@ ROOT = Path(__file__).resolve().parent.parent
 MAIN = ROOT / "backend" / "main.py"
 PY = sys.executable
 HUB_URL = "http://localhost:8100"
+BASELINE = ROOT / "demo" / "baseline"
+# The files the agents may change, and so the files a reset restores.
+TRACKED = ["backend/main.py", "frontend/src"]
 
 
 def rename(text: str) -> str:
@@ -51,6 +56,31 @@ def hub_reset() -> None:
     urllib.request.urlopen(req, timeout=10).read()
 
 
+def snapshot() -> None:
+    shutil.rmtree(BASELINE, ignore_errors=True)
+    for rel in TRACKED:
+        src, dest = ROOT / rel, BASELINE / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dest)
+        else:
+            shutil.copy2(src, dest)
+
+
+def restore_baseline() -> None:
+    for rel in TRACKED:
+        src, dest = BASELINE / rel, ROOT / rel
+        if src.is_dir():
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(src, dest)
+        else:
+            shutil.copy2(src, dest)
+    state = ROOT / ".agentsync"
+    shutil.rmtree(state, ignore_errors=True)
+    state.mkdir()
+    (state / "frontend.json").write_text(json.dumps({"version": 1, "failed": None}))
+
+
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     original = MAIN.read_text()
@@ -59,8 +89,10 @@ def main() -> None:
     elif cmd == "restore":
         MAIN.write_text(restore(original))
     elif cmd == "reset":
-        MAIN.write_text(restore(original))
+        restore_baseline()
         hub_reset()
+    elif cmd == "snapshot":
+        snapshot()
     elif cmd == "seed":
         hub_reset()
         try:
