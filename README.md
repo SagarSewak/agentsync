@@ -8,7 +8,7 @@ The demo app is a small expense tracker: a FastAPI backend and a React
 ```
 backend/    FastAPI expense API (GET/POST /expenses)
 frontend/   React + Vite + TypeScript app; types generated from the contract
-hub/        contract store + breaking-change check (oasdiff)
+hub/        sync hub (FastAPI + SQLite), oasdiff check, dashboard/ (React)
 e2e/        Playwright browser tests
 scripts/    demo helpers
 ```
@@ -40,3 +40,24 @@ Each stage is a git tag that runs on its own:
 `hub/contracts/v1.json` is the agreed contract, exported from the backend with
 `hub/export_contract.py`. `hub/check.py` exports the backend's contract as it
 is now and runs `oasdiff breaking` against the newest agreed version.
+
+### stage-2: dashboard with version timeline and red/green diffs
+
+```bash
+./dev.sh                                  # dashboard on http://localhost:5174
+.venv/bin/python scripts/demo.py seed     # v2 safe, v3 breaking rename, v4 safe
+```
+
+Click through v1 to v4 on the dashboard. Each version shows oasdiff's list of
+changes (red breaking, amber warning, green safe) and a red and green line diff
+of the contract. To make a change by hand:
+
+```bash
+.venv/bin/python scripts/demo.py rename
+.venv/bin/python hub/check.py --propose "Rename amount to amount_inr"
+.venv/bin/python scripts/demo.py reset    # backend restored, hub back to only v1
+```
+
+The hub (`hub/app.py`, port 8100) stores every version in `hub/hub.db`.
+A proposal names the version it is based on; if the contract has moved on
+since, the hub answers 409 and the proposer must re-base.

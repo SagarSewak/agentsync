@@ -14,9 +14,13 @@ trap 'kill "${pids[@]}" 2>/dev/null; exit 0' INT TERM
 
 start backend  backend  ../.venv/bin/uvicorn main:app --reload --port 8000
 start frontend frontend npm run dev
+start hub      hub      ../.venv/bin/uvicorn app:app --reload --port 8100
+start dashboard hub/dashboard npm run dev
 
 echo
 echo "Expense app:  http://localhost:5173"
+echo "Dashboard:    http://localhost:5174"
 echo "Backend API:  http://localhost:8000/docs"
+echo "Hub API:      http://localhost:8100/docs"
 echo "Ctrl+C to stop."
 wait

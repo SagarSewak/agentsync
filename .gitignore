@@ -11,3 +11,4 @@ e2e/test-results/
 e2e/playwright-report/
 .agentsync/
 .DS_Store
+hub/contracts/hub-latest.json
