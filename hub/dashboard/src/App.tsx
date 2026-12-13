@@ -3,6 +3,7 @@ import { getJSON, timeAgo, type Change, type Contract, type ContractSummary } fr
 import { Approvals } from './Approvals'
 import { Feed, type Preset } from './Feed'
 import { JsonDiff } from './JsonDiff'
+import { Scoreboard } from './Scoreboard'
 
 const POLL_MS = 1500
 
@@ -158,8 +159,17 @@ function VersionDetail({ version }: { version: number }) {
   )
 }
 
+const MODE_NAMES: Record<string, string> = { agentsync: 'AgentSync', chat: 'Free chat', none: 'No sync' }
+
 export default function App() {
   const versions = usePoll<ContractSummary[]>('/api/contracts', [])
+  const mode = usePoll<{ mode: string }>('/api/mode', { mode: 'agentsync' }).mode
+  const [tab, setTab] = useState<'contracts' | 'scoreboard'>(() =>
+    location.hash === '#scoreboard' ? 'scoreboard' : 'contracts',
+  )
+  useEffect(() => {
+    history.replaceState(null, '', tab === 'scoreboard' ? '#scoreboard' : '#')
+  }, [tab])
   const [selected, setSelected] = useState<number | null>(null)
   const [seenLatest, setSeenLatest] = useState<number | null>(null)
   const latest = versions[0]?.version ?? null
@@ -177,13 +187,29 @@ export default function App() {
       <div className="topbar">
         <span className="brand">AgentSync</span>
         <span className="pill">{latest ? `Contract v${latest}` : 'Hub offline'}</span>
+        {mode !== 'agentsync' && <span className="pill mode">Mode: {MODE_NAMES[mode] ?? mode}</span>}
+        <nav className="tabs">
+          <button className={tab === 'contracts' ? 'on' : ''} onClick={() => setTab('contracts')}>
+            Contracts
+          </button>
+          <button className={tab === 'scoreboard' ? 'on' : ''} onClick={() => setTab('scoreboard')}>
+            Scoreboard
+          </button>
+        </nav>
         <span className={`live ${latest ? 'on' : ''}`}>live</span>
       </div>
-      <div className="columns">
-        <Timeline versions={versions} selected={selected} onSelect={setSelected} />
-        {selected !== null ? <VersionDetail key={selected} version={selected} /> : <section className="detail" />}
-        <Feed presets={PRESETS} />
-      </div>
+      {tab === 'contracts' ? (
+        <div className="columns">
+          <Timeline versions={versions} selected={selected} onSelect={setSelected} />
+          {selected !== null ? <VersionDetail key={selected} version={selected} /> : <section className="detail" />}
+          <Feed presets={PRESETS} />
+        </div>
+      ) : (
+        <div className="columns wide">
+          <Scoreboard />
+          <Feed presets={[]} />
+        </div>
+      )}
       <Approvals />
     </div>
   )

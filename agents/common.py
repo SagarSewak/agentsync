@@ -74,6 +74,16 @@ class Hub:
         except httpx.HTTPError:
             pass
 
+    def mode(self) -> str:
+        """agentsync | chat | none (set on the hub, used for the scoreboard)."""
+        return self.get("/api/mode")["mode"]
+
+    def message_other(self, text: str) -> None:
+        """Free-chat mode: a plain-words message that lands as a task for the other agent."""
+        other = "frontend" if self.name == "backend" else "backend"
+        self.post("/api/tasks", {"agent": other, "text": text, "sender": self.name})
+        log(self.name, f"message to {other}: {text}")
+
     def latest(self) -> dict:
         return self.get("/api/contracts/latest")
 
@@ -172,6 +182,15 @@ async def pause_for_limit(hub: Hub, err: UsageLimit) -> None:
     hub.status("paused", "usage limit reached")
     import anyio
     await anyio.sleep(PAUSE_ON_LIMIT)
+
+
+STYLE = """Everything you write as text appears in a chat feed the other developer and
+an audience watch live. Write one short sentence per message, plain
+language, no markdown, no line breaks. Your last message is a single sentence
+saying what you changed."""
+
+CHAT_RULES = """Only message the other agent when they need to act on something; never send
+thanks or acknowledgements. You may send at most 2 messages per task."""
 
 
 def text_result(text: str, error: bool = False) -> dict:

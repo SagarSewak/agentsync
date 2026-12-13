@@ -79,6 +79,21 @@ CREATE TABLE IF NOT EXISTS requests (
     decided_at  TEXT,
     version     INTEGER
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS results (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at        TEXT NOT NULL,
+    mode      TEXT NOT NULL,
+    scenario  INTEGER NOT NULL,
+    passed    INTEGER NOT NULL,
+    seconds   INTEGER NOT NULL DEFAULT 0,
+    cost      REAL NOT NULL DEFAULT 0,
+    agents    TEXT NOT NULL DEFAULT '',
+    note      TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS agents (
     name        TEXT PRIMARY KEY,
     state       TEXT NOT NULL,
@@ -107,6 +122,10 @@ def db() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     with db() as conn:
         conn.executescript(SCHEMA)
+        try:  # hub.db files from stage 3/4 lack this column
+            conn.execute("ALTER TABLE tasks ADD COLUMN sender TEXT")
+        except sqlite3.OperationalError:
+            pass
         if conn.execute("SELECT COUNT(*) FROM contracts").fetchone()[0] == 0:
             conn.execute(
                 "INSERT INTO contracts (version, spec, created_at, author, reason)"
@@ -522,6 +541,7 @@ def create_message(body: MessageIn) -> dict:
 class TaskIn(BaseModel):
     agent: str  # "backend" or "frontend"
     text: str
+    sender: str | None = None  # set when one agent messages the other (free-chat mode)
 
 
 class TaskStatus(BaseModel):
@@ -532,10 +552,13 @@ class TaskStatus(BaseModel):
 def create_task(body: TaskIn) -> dict:
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO tasks (agent, text, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (body.agent, body.text, now(), now()),
+            "INSERT INTO tasks (agent, text, created_at, updated_at, sender) VALUES (?, ?, ?, ?, ?)",
+            (body.agent, body.text, now(), now(), body.sender),
         )
-        post_message(conn, f"human:{body.agent}", "task", body.text, {"task_id": cur.lastrowid})
+        if body.sender:
+            post_message(conn, body.sender, "chat", body.text, {"task_id": cur.lastrowid, "to": body.agent})
+        else:
+            post_message(conn, f"human:{body.agent}", "task", body.text, {"task_id": cur.lastrowid})
     return {"id": cur.lastrowid}
 
 
@@ -585,11 +608,87 @@ def list_agents() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# ---------------------------------------------------------------- coordination mode
+
+MODES = {
+    "agentsync": "AgentSync: shared versioned contract, oasdiff, generated types",
+    "chat": "Free chat: the agents message each other in plain words, no contract",
+    "none": "No sync: each agent works alone",
+}
+
+
+class ModeIn(BaseModel):
+    mode: str
+
+
+def get_mode(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = 'mode'").fetchone()
+    return row["value"] if row else "agentsync"
+
+
+@app.get("/api/mode")
+def read_mode() -> dict:
+    with db() as conn:
+        mode = get_mode(conn)
+    return {"mode": mode, "description": MODES[mode]}
+
+
+@app.put("/api/mode")
+def write_mode(body: ModeIn) -> dict:
+    if body.mode not in MODES:
+        raise HTTPException(422, f"mode must be one of {sorted(MODES)}")
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (body.mode,),
+        )
+    return {"mode": body.mode, "description": MODES[body.mode]}
+
+
+# ---------------------------------------------------------------- scoreboard results
+
+class ResultIn(BaseModel):
+    at: str | None = None
+    mode: str
+    scenario: int
+    passed: bool
+    seconds: int = 0
+    cost: float = 0
+    agents: str = ""
+    note: str = ""
+
+
+@app.post("/api/results")
+def add_result(body: ResultIn) -> dict:
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO results (at, mode, scenario, passed, seconds, cost, agents, note)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (body.at or now(), body.mode, body.scenario, int(body.passed), body.seconds,
+             body.cost, body.agents, body.note),
+        )
+    return {"id": cur.lastrowid}
+
+
+@app.get("/api/results")
+def list_results() -> list[dict]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM results ORDER BY id").fetchall()
+    return [{**dict(r), "passed": bool(r["passed"])} for r in rows]
+
+
+@app.delete("/api/results")
+def clear_results() -> dict:
+    with db() as conn:
+        conn.execute("DELETE FROM results")
+    return {"ok": True}
+
+
 # ---------------------------------------------------------------- admin
 
 @app.post("/api/reset")
 def reset() -> dict:
-    """Back to only v1, for repeatable demos and tests."""
+    """Back to only v1 in AgentSync mode, for repeatable demos and tests (scoreboard results stay)."""
     with db() as conn:
         conn.execute("DELETE FROM contracts")
         conn.execute("DELETE FROM proposals")
@@ -597,6 +696,7 @@ def reset() -> dict:
         conn.execute("DELETE FROM tasks")
         conn.execute("DELETE FROM agents")
         conn.execute("DELETE FROM requests")
-        conn.execute("DELETE FROM sqlite_sequence")
+        conn.execute("DELETE FROM settings")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name != 'results'")
     init_db()
     return {"ok": True}

@@ -17,7 +17,9 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "hub"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT, Hub, UsageLimit, log, pause_for_limit, run_claude, text_result  # noqa: E402
+from common import (  # noqa: E402
+    CHAT_RULES, ROOT, STYLE, Hub, UsageLimit, log, pause_for_limit, run_claude, text_result,
+)
 from export_contract import export_contract  # noqa: E402
 
 NAME = "backend"
@@ -41,10 +43,22 @@ How to work:
    If the hub says the proposal is stale, call propose_contract again: the
    tool re-bases on the newest version for you.
 
-Everything you write as text appears in a chat feed the other developer and
-an audience watch live. Write one short sentence per message, plain
-language, no markdown, no line breaks. Your last message is a single sentence
-saying what you changed. Do not explain what tools are."""
+Do not explain what tools are.
+"""+ "\n" + STYLE
+
+
+SYSTEM_CHAT = """You are the backend developer's coding agent.
+The backend is a FastAPI app in main.py (your working directory). A separate
+frontend agent owns the React frontend; you never edit frontend code. There
+is no shared contract and no checking tool: when you change the API, tell the
+frontend agent what changed in plain words with message_frontend, so it can
+update its side. If the frontend agent asks you for something, add it.
+""" + CHAT_RULES + "\n" + STYLE
+
+SYSTEM_NONE = """You are the backend developer's coding agent.
+The backend is a FastAPI app in main.py (your working directory). Make the
+change your developer asks for. You have no way to contact the frontend.
+""" + STYLE
 
 
 class BackendAgent:
@@ -53,6 +67,7 @@ class BackendAgent:
         self.base_version = 0
         self.proposed_version: int | None = None
         self.rejected = False
+        self.messages_sent = 0
 
     # ------------------------------------------------------------ tools for Claude
 
@@ -108,7 +123,17 @@ class BackendAgent:
                 return text_result(f"The hub refused the proposal: {body}", error=True)
             return text_result(await agent.after_proposal(body))
 
-        return create_sdk_mcp_server(name="agentsync", tools=[check_contract, propose_contract])
+        @tool("message_frontend", "Send the frontend agent a message in plain words.", {"text": str})
+        async def message_frontend(args: dict) -> dict:
+            agent.messages_sent += 1
+            if agent.messages_sent > 2:
+                return text_result("You already sent 2 messages for this task; stop.", error=True)
+            hub.message_other(args["text"])
+            return text_result("Sent.")
+
+        return create_sdk_mcp_server(
+            name="agentsync", tools=[check_contract, propose_contract, message_frontend]
+        )
 
     async def after_proposal(self, proposal: dict) -> str:
         """What the hub did with a proposal, in words for Claude."""
@@ -141,9 +166,32 @@ class BackendAgent:
 
     # ------------------------------------------------------------ main loop
 
+    async def work_plain(self, ask: str, mode: str) -> bool:
+        """Free-chat or no-sync mode: just change the code (and maybe message the frontend)."""
+        hub = self.hub
+        self.messages_sent = 0
+        chat = mode == "chat"
+        try:
+            await run_claude(
+                hub, prompt=f"{ask}\n\nMake the change in main.py.", cwd=BACKEND,
+                system=SYSTEM_CHAT if chat else SYSTEM_NONE,
+                mcp_server=self.build_tools() if chat else None,
+                mcp_tools=["message_frontend"] if chat else [],
+            )
+        except UsageLimit:
+            raise
+        except Exception as err:
+            hub.say(f"I hit an error and stopped: {err}", kind="error")
+            return False
+        hub.say("Backend change done.", kind="done")
+        return True
+
     async def work(self, ask: str) -> bool:
         """One Claude session for one ask. Returns False if it failed."""
         hub = self.hub
+        mode = hub.mode()
+        if mode != "agentsync":
+            return await self.work_plain(ask, mode)
         snapshot = MAIN.read_text()
         self.base_version = hub.latest()["version"]
         self.proposed_version = None
@@ -187,7 +235,8 @@ class BackendAgent:
         hub.task_status(task["id"], "working")
         hub.status("working", task["text"])
         try:
-            ok = await self.work(f"Your developer asks: {task['text']}")
+            who = "The frontend agent says" if task.get("sender") == "frontend" else "Your developer asks"
+            ok = await self.work(f"{who}: {task['text']}")
         except UsageLimit:
             hub.task_status(task["id"], "open")  # try again after the pause
             raise

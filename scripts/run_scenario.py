@@ -87,7 +87,8 @@ def main() -> int:
     parser.add_argument("scenario", type=int, choices=sorted(SCENARIOS))
     parser.add_argument("--no-reset", action="store_true")
     parser.add_argument("--timeout", type=float, default=900)
-    parser.add_argument("--mode", default="agentsync", help="label stored with the result")
+    parser.add_argument("--mode", default="agentsync", choices=["agentsync", "chat", "none"],
+                        help="how the agents coordinate: AgentSync, free chat, or no sync")
     parser.add_argument("--manual", action="store_true", help="wait for a human to approve on the dashboard")
     parser.add_argument("--reject", action="store_true",
                         help="reject everything, then check that nothing changed on either side")
@@ -97,6 +98,8 @@ def main() -> int:
     if not args.no_reset:
         print("Resetting code and hub to the baseline...")
         reset()
+    HUB.put("/api/mode", json={"mode": args.mode})
+    print(f"Mode: {HUB.get('/api/mode').json()['description']}")
     started = time.time()
     print(f"Scenario {args.scenario}: {scenario['title']}")
     for task in scenario["tasks"]:
@@ -118,13 +121,20 @@ def main() -> int:
     print(f"Agents finished: {status} after {seconds}s. Running the browser test...")
     passed = run_test(args.scenario)
     print(f"Scenario {args.scenario}: {'PASS' if passed else 'FAIL'}")
+    cost = round(sum(m["data"].get("cost", 0) for m in HUB.get("/api/messages").json()
+                     if m["kind"] == "usage"), 2)
+    if not args.reject:
+        HUB.post("/api/results", json={
+            "mode": args.mode, "scenario": args.scenario, "passed": passed,
+            "seconds": seconds, "cost": cost, "agents": status,
+        })
 
     RESULTS.parent.mkdir(exist_ok=True)
     with RESULTS.open("a") as f:
         f.write(json.dumps({
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "scenario": args.scenario, "mode": args.mode, "passed": passed,
-            "agents": status, "seconds": seconds,
+            "agents": status, "seconds": seconds, "cost": cost,
         }) + "\n")
     return 0 if passed else 1
 

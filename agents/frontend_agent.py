@@ -18,8 +18,9 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
-    HUB_URL, ROOT, Hub, UsageLimit, log, pause_for_limit, read_state, run_claude, text_result, write_state,
-)  # noqa: E402
+    CHAT_RULES, HUB_URL, ROOT, STYLE, Hub, UsageLimit, log, pause_for_limit, read_state, run_claude,
+    text_result, write_state,
+)
 
 NAME = "frontend"
 FRONTEND = ROOT / "frontend"
@@ -47,11 +48,27 @@ When the contract changes you get the list of changes and the tsc output.
 Fix every error tsc reports, then use anything new the change offers if the
 backend's reason says the UI should (for example, new paging parameters
 mean a "Load more" button). Call the typecheck tool until it passes.
+""" + "\n" + STYLE
 
-Everything you write as text appears in a chat feed the other developer and
-an audience watch live. Write one short sentence per message, plain
-language, no markdown, no line breaks. Your last message is a single sentence
-saying what you changed."""
+BASE_PLAIN = """You are the frontend developer's coding agent.
+The frontend is a React + Vite + TypeScript expense tracker; your working
+directory is the frontend folder. src/api/schema.d.ts holds the API types.
+Nobody regenerates it for you: when the API changes, update it by hand.
+The app talks to the backend only through src/api/client.ts. Keep the
+existing look and the existing data-testid attributes, and keep the
+"Add expense" form working. Call the typecheck tool until it passes.
+"""
+
+SYSTEM_CHAT = BASE_PLAIN + """
+A separate backend agent owns the FastAPI backend; you never edit it. It may
+message you about API changes. If you need something the API does not have,
+ask the backend agent with message_backend in plain words.
+""" + CHAT_RULES + "\n" + STYLE
+
+SYSTEM_NONE = BASE_PLAIN + """
+You cannot contact the backend or its developer; do the best you can on the
+frontend side.
+""" + STYLE
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -91,6 +108,7 @@ class FrontendAgent:
         # Developer asks parked until the backend delivers what we requested.
         self.waiting: list[dict] = state.get("waiting", [])
         self.requested: int | None = None
+        self.messages_sent = 0
 
     def save(self) -> None:
         write_state(NAME, {"version": self.version, "failed": self.failed, "waiting": self.waiting})
@@ -123,7 +141,17 @@ class FrontendAgent:
                 "backend adds it."
             )
 
-        return create_sdk_mcp_server(name="agentsync", tools=[typecheck_tool, request_backend_change])
+        @tool("message_backend", "Send the backend agent a message in plain words.", {"text": str})
+        async def message_backend(args: dict) -> dict:
+            agent.messages_sent += 1
+            if agent.messages_sent > 2:
+                return text_result("You already sent 2 messages for this task; stop.", error=True)
+            hub.message_other(args["text"])
+            return text_result("Sent.")
+
+        return create_sdk_mcp_server(
+            name="agentsync", tools=[typecheck_tool, request_backend_change, message_backend]
+        )
 
     # ------------------------------------------------------------ sync to a new contract
 
@@ -212,11 +240,19 @@ class FrontendAgent:
         hub = self.hub
         hub.task_status(task["id"], "working")
         hub.status("working", task["text"], self.version)
-        prompt = f"Your developer asks: {task['text']}\nFinish with typecheck passing."
+        mode = hub.mode()
+        who = "The backend agent says" if task.get("sender") == "backend" else "Your developer asks"
+        prompt = f"{who}: {task['text']}\nFinish with typecheck passing."
+        system, tools = {
+            "agentsync": (SYSTEM, TOOLS),
+            "chat": (SYSTEM_CHAT, ["typecheck", "message_backend"]),
+            "none": (SYSTEM_NONE, ["typecheck"]),
+        }[mode]
         self.requested = None
+        self.messages_sent = 0
         try:
-            await run_claude(hub, prompt=prompt, system=SYSTEM, cwd=FRONTEND,
-                             mcp_server=self.build_tools(), mcp_tools=TOOLS)
+            await run_claude(hub, prompt=prompt, system=system, cwd=FRONTEND,
+                             mcp_server=self.build_tools(), mcp_tools=tools)
             if self.requested:
                 self.waiting.append({"request_id": self.requested, "task": task["text"]})
                 self.save()
@@ -242,7 +278,9 @@ class FrontendAgent:
                     self.save()
                 self.epoch = epoch
                 latest = hub.latest()
-                if latest["version"] > self.version and latest["version"] != self.failed:
+                # Only AgentSync mode has contract notices to follow.
+                if hub.mode() == "agentsync" and latest["version"] > self.version \
+                        and latest["version"] != self.failed:
                     await self.sync(hub.get(f"/api/contracts/{latest['version']}/since/{self.version}"))
                 for task in hub.open_tasks():
                     await self.handle_task(task)

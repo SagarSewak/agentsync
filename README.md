@@ -129,3 +129,47 @@ developer and approves after 3 seconds):
 
 If Claude's usage limit is reached, an agent says so once in the chat and
 pauses for 5 minutes (`AGENTSYNC_LIMIT_PAUSE` seconds) before trying again.
+
+### stage-5: scoreboard comparing no sync, free chat and AgentSync
+
+```bash
+./dev.sh
+.venv/bin/python scripts/scoreboard.py          # 3 scenarios x 3 modes (9 agent runs)
+```
+
+Open the dashboard's **Scoreboard** tab (http://localhost:5174/#scoreboard).
+Each run resets the code and the hub, switches the agents to one way of
+coordinating, gives them the scenario's task and then runs the scenario's
+browser test. The bar chart shows the share of runs where the app still
+worked; the table below breaks it down by scenario, with time and Claude cost.
+
+| Mode | What the agents can do |
+| --- | --- |
+| No sync | Each agent changes only its own side; neither hears from the other |
+| Free chat | The agents message each other in plain words; no contract, no oasdiff, types kept up to date by hand |
+| AgentSync | Shared versioned contract in the hub, oasdiff check, approvals, regenerated types and tsc |
+
+The mode lives in the hub (`PUT /api/mode`) and the agents read it before
+each task. One scenario in one mode:
+`.venv/bin/python scripts/run_scenario.py 2 --mode chat`. Options:
+`--modes none,chat`, `--scenarios 1,3`, `--runs 2`, `--clear`.
+A full scoreboard costs roughly $30 of Claude usage on Opus 5.5 and can reach
+a Claude subscription's 5-hour limit.
+
+## Ports
+
+| Service | URL |
+| --- | --- |
+| Expense app (frontend) | http://localhost:5173 |
+| Dashboard | http://localhost:5174 |
+| Backend API | http://localhost:8000/docs |
+| Hub API | http://localhost:8100/docs |
+
+## Before each live demo
+
+```bash
+.venv/bin/python scripts/demo.py reset   # code to demo/baseline, hub to v1, AgentSync mode
+```
+
+`scripts/demo.py snapshot` saves the current code as the new baseline (only
+do this on purpose, after changing the demo app by hand).
