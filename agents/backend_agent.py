@@ -17,13 +17,14 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "hub"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT, Hub, log, run_claude, text_result  # noqa: E402
+from common import ROOT, Hub, UsageLimit, log, pause_for_limit, run_claude, text_result  # noqa: E402
 from export_contract import export_contract  # noqa: E402
 
 NAME = "backend"
 BACKEND = ROOT / "backend"
 MAIN = BACKEND / "main.py"
 POLL_SECONDS = 2
+APPROVAL_TIMEOUT = 15 * 60  # seconds a breaking proposal may wait for a human
 
 SYSTEM = """You are the backend developer's coding agent in AgentSync.
 The backend is a FastAPI app in main.py (your working directory). FastAPI
@@ -51,6 +52,7 @@ class BackendAgent:
         self.hub = Hub(NAME)
         self.base_version = 0
         self.proposed_version: int | None = None
+        self.rejected = False
 
     # ------------------------------------------------------------ tools for Claude
 
@@ -104,12 +106,31 @@ class BackendAgent:
                 )
             if res.status_code >= 400:
                 return text_result(f"The hub refused the proposal: {body}", error=True)
-            return text_result(agent.after_proposal(body))
+            return text_result(await agent.after_proposal(body))
 
         return create_sdk_mcp_server(name="agentsync", tools=[check_contract, propose_contract])
 
-    def after_proposal(self, proposal: dict) -> str:
+    async def after_proposal(self, proposal: dict) -> str:
         """What the hub did with a proposal, in words for Claude."""
+        if proposal["status"] == "pending":
+            self.hub.say("This one is breaking, so I'm waiting for my developer to approve it.", kind="status")
+            self.hub.status("waiting", f"approval for proposal #{proposal['id']}")
+            waited = 0
+            while proposal["status"] == "pending" and waited < APPROVAL_TIMEOUT:
+                await anyio.sleep(1.5)
+                waited += 1.5
+                proposal = self.hub.get(f"/api/proposals/{proposal['id']}")
+            self.hub.status("working", "approval received")
+        if proposal["status"] == "rejected":
+            self.rejected = True
+            return ("Your developer REJECTED this proposal. Stop now: do not edit main.py again and "
+                    "do not propose anything else. Your change will be undone for you.")
+        if proposal["status"] == "pending":
+            self.rejected = True
+            return "Nobody approved the proposal in time. Stop now; your change will be undone."
+        if proposal["status"] == "stale":
+            self.base_version = self.hub.latest()["version"]
+            return f"The proposal went stale; the contract is now v{self.base_version}. Propose again."
         if proposal["status"] == "no_change":
             return "The hub found no contract changes, so nothing was published."
         if proposal["status"] == "accepted":
@@ -120,15 +141,15 @@ class BackendAgent:
 
     # ------------------------------------------------------------ main loop
 
-    async def handle_task(self, task: dict) -> None:
+    async def work(self, ask: str) -> bool:
+        """One Claude session for one ask. Returns False if it failed."""
         hub = self.hub
-        hub.task_status(task["id"], "working")
-        hub.status("working", task["text"])
+        snapshot = MAIN.read_text()
         self.base_version = hub.latest()["version"]
         self.proposed_version = None
+        self.rejected = False
         prompt = (
-            f"Your developer asks: {task['text']}\n\n"
-            f"The agreed contract is v{self.base_version}. Make the change in main.py, "
+            f"{ask}\n\nThe agreed contract is v{self.base_version}. Make the change in main.py, "
             "check the contract, then propose it."
         )
         try:
@@ -140,14 +161,56 @@ class BackendAgent:
                 mcp_server=self.build_tools(),
                 mcp_tools=["check_contract", "propose_contract"],
             )
+        except UsageLimit:
+            if not self.proposed_version:
+                MAIN.write_text(snapshot)
+                raise
         except Exception as err:  # keep the agent alive for the next task
             hub.say(f"I hit an error and stopped: {err}", kind="error")
-            hub.task_status(task["id"], "failed")
-            return
+            MAIN.write_text(snapshot)
+            return False
+        if self.rejected:
+            MAIN.write_text(snapshot)
+            hub.say("My change was not approved, so I put main.py back the way it was.", kind="status")
+            return True
         if self.proposed_version:
             hub.say(f"Backend now matches contract v{self.proposed_version}.", kind="done",
                     version=self.proposed_version)
-        hub.task_status(task["id"], "done")
+        elif MAIN.read_text() != snapshot:
+            hub.say("I changed main.py but never got it into the contract; undoing my change.", kind="error")
+            MAIN.write_text(snapshot)
+            return False
+        return True
+
+    async def handle_task(self, task: dict) -> None:
+        hub = self.hub
+        hub.task_status(task["id"], "working")
+        hub.status("working", task["text"])
+        try:
+            ok = await self.work(f"Your developer asks: {task['text']}")
+        except UsageLimit:
+            hub.task_status(task["id"], "open")  # try again after the pause
+            raise
+        hub.task_status(task["id"], "done" if ok else "failed")
+
+    async def handle_request(self, request: dict) -> None:
+        """A frontend request the backend developer approved."""
+        hub = self.hub
+        hub.post(f"/api/requests/{request['id']}/working")
+        hub.status("working", f"request #{request['id']}")
+        hub.say(f"My developer approved request #{request['id']}, so I'm adding it now.", kind="status")
+        ask = (
+            f"The frontend agent asked for this, and your developer approved it: {request['text']}"
+            + (f"\nWhy they need it: {request['why']}" if request.get("why") else "")
+            + "\nAdd it without breaking existing clients if you can (for example give new "
+            "request fields a default)."
+        )
+        try:
+            await self.work(ask)
+        except UsageLimit:
+            hub.post(f"/api/requests/{request['id']}/retry")
+            raise
+        hub.post(f"/api/requests/{request['id']}/done", {"version": self.proposed_version})
 
     async def run(self) -> None:
         hub = self.hub
@@ -158,6 +221,10 @@ class BackendAgent:
                 hub.status("idle", "waiting for tasks", latest)
                 for task in hub.open_tasks():
                     await self.handle_task(task)
+                for request in hub.get("/api/requests", status="approved"):
+                    await self.handle_request(request)
+            except UsageLimit as err:
+                await pause_for_limit(hub, err)
             except Exception as err:  # hub restarting, network blip
                 log(NAME, f"waiting for hub: {err}")
             await anyio.sleep(POLL_SECONDS)

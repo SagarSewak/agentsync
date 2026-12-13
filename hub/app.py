@@ -24,6 +24,8 @@ from pydantic import BaseModel
 HUB = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("HUB_DB", HUB / "hub.db"))
 SEED_CONTRACT = HUB / "contracts" / "v1.json"
+# Breaking proposals wait for the backend developer's yes (HUB_REQUIRE_APPROVAL=0 turns it off).
+REQUIRE_APPROVAL = os.environ.get("HUB_REQUIRE_APPROVAL", "1") != "0"
 
 BREAKING, WARNING, INFO = 3, 2, 1
 
@@ -66,6 +68,16 @@ CREATE TABLE IF NOT EXISTS tasks (
     status      TEXT NOT NULL DEFAULT 'open',
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    author      TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    why         TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    created_at  TEXT NOT NULL,
+    decided_at  TEXT,
+    version     INTEGER
 );
 CREATE TABLE IF NOT EXISTS agents (
     name        TEXT PRIMARY KEY,
@@ -251,6 +263,11 @@ def accept(conn: sqlite3.Connection, proposal_id: int) -> int:
         "UPDATE proposals SET status = 'accepted', decided_at = ?, version = ? WHERE id = ?",
         (now(), version, proposal_id),
     )
+    # A request the backend was working on is delivered by this version.
+    conn.execute(
+        "UPDATE requests SET status = 'done', version = ?, decided_at = ? WHERE status = 'working'",
+        (version, now()),
+    )
     changes = json.loads(p["changes"])
     post_message(
         conn, "hub", "notice",
@@ -265,6 +282,11 @@ def accept(conn: sqlite3.Connection, proposal_id: int) -> int:
 def create_proposal(body: ProposalIn) -> dict:
     with db() as conn:
         current = latest_row(conn)
+        waiting = conn.execute("SELECT id FROM proposals WHERE status = 'pending'").fetchone()
+        if waiting:
+            raise HTTPException(
+                409, f"Proposal #{waiting['id']} is still waiting for approval; only one change can be open at a time."
+            )
         if body.base_version != current["version"]:
             with db() as log:
                 post_message(
@@ -293,7 +315,15 @@ def create_proposal(body: ProposalIn) -> dict:
                 f"Proposal #{proposal_id} on v{body.base_version}: {body.reason}",
                 {"proposal_id": proposal_id, "breaking": breaking},
             )
-            accept(conn, proposal_id)
+            if breaking and REQUIRE_APPROVAL:
+                post_message(
+                    conn, "hub", "approval",
+                    f"Proposal #{proposal_id} would break the frontend ({describe(changes)}). "
+                    "Waiting for the backend developer to approve or reject it.",
+                    {"proposal_id": proposal_id, "breaking": True},
+                )
+            else:
+                accept(conn, proposal_id)
         row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
     return proposal_out(row)
 
@@ -316,10 +346,150 @@ def diff_against_latest(body: DiffIn) -> dict:
 
 
 @app.get("/api/proposals")
-def list_proposals() -> list[dict]:
+def list_proposals(status: str | None = None) -> list[dict]:
     with db() as conn:
-        rows = conn.execute("SELECT * FROM proposals ORDER BY id DESC").fetchall()
+        if status:
+            rows = conn.execute("SELECT * FROM proposals WHERE status = ? ORDER BY id DESC", (status,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM proposals ORDER BY id DESC").fetchall()
     return [proposal_out(r) for r in rows]
+
+
+@app.get("/api/proposals/{proposal_id}")
+def get_proposal(proposal_id: int) -> dict:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "No such proposal")
+    return proposal_out(row)
+
+
+def _pending_proposal(conn: sqlite3.Connection, proposal_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "No such proposal")
+    if row["status"] != "pending":
+        raise HTTPException(409, f"Proposal #{proposal_id} is already {row['status']}")
+    return row
+
+
+@app.post("/api/proposals/{proposal_id}/approve")
+def approve_proposal(proposal_id: int) -> dict:
+    with db() as conn:
+        row = _pending_proposal(conn, proposal_id)
+        if row["base_version"] != latest_row(conn)["version"]:
+            conn.execute("UPDATE proposals SET status = 'stale', decided_at = ? WHERE id = ?", (now(), proposal_id))
+            post_message(conn, "hub", "stale", f"Proposal #{proposal_id} went stale while it waited.")
+        else:
+            post_message(conn, "human:backend", "approved", f"Approved proposal #{proposal_id}.",
+                         {"proposal_id": proposal_id})
+            accept(conn, proposal_id)
+        row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+    return proposal_out(row)
+
+
+@app.post("/api/proposals/{proposal_id}/reject")
+def reject_proposal(proposal_id: int) -> dict:
+    with db() as conn:
+        _pending_proposal(conn, proposal_id)
+        conn.execute("UPDATE proposals SET status = 'rejected', decided_at = ? WHERE id = ?", (now(), proposal_id))
+        post_message(conn, "human:backend", "rejected", f"Rejected proposal #{proposal_id}.",
+                     {"proposal_id": proposal_id})
+        post_message(conn, "hub", "rejected",
+                     f"Proposal #{proposal_id} was rejected. The contract stays as it is.",
+                     {"proposal_id": proposal_id})
+        row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+    return proposal_out(row)
+
+
+# ---------------------------------------------------------------- requests (frontend asks backend)
+
+class RequestIn(BaseModel):
+    author: str = "frontend"
+    text: str
+    why: str = ""
+
+
+class RequestDone(BaseModel):
+    version: int | None = None
+
+
+def request_out(row: sqlite3.Row) -> dict:
+    return dict(row)
+
+
+@app.post("/api/requests")
+def create_request(body: RequestIn) -> dict:
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO requests (author, text, why, created_at) VALUES (?, ?, ?, ?)",
+            (body.author, body.text, body.why, now()),
+        )
+        request_id = cur.lastrowid
+        post_message(conn, body.author, "request", f"Request #{request_id} for the backend: {body.text}",
+                     {"request_id": request_id, "why": body.why})
+        post_message(conn, "hub", "approval",
+                     f"Request #{request_id} is waiting for the backend developer to approve or reject it.",
+                     {"request_id": request_id})
+        row = conn.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
+    return request_out(row)
+
+
+@app.get("/api/requests")
+def list_requests(status: str | None = None) -> list[dict]:
+    with db() as conn:
+        if status:
+            rows = conn.execute("SELECT * FROM requests WHERE status = ? ORDER BY id", (status,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM requests ORDER BY id").fetchall()
+    return [request_out(r) for r in rows]
+
+
+def _set_request(request_id: int, status: str, expect: str, version: int | None = None) -> dict:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "No such request")
+        if row["status"] != expect:
+            raise HTTPException(409, f"Request #{request_id} is {row['status']}, not {expect}")
+        conn.execute(
+            "UPDATE requests SET status = ?, decided_at = ?, version = COALESCE(?, version) WHERE id = ?",
+            (status, now(), version, request_id),
+        )
+        if status in ("approved", "rejected"):
+            post_message(conn, "human:backend", status, f"{status.capitalize()} request #{request_id}.",
+                         {"request_id": request_id})
+        if status == "rejected":
+            post_message(conn, "hub", "rejected", f"Request #{request_id} was rejected; the backend will not change.",
+                         {"request_id": request_id})
+        row = conn.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
+    return request_out(row)
+
+
+@app.post("/api/requests/{request_id}/approve")
+def approve_request(request_id: int) -> dict:
+    return _set_request(request_id, "approved", "pending")
+
+
+@app.post("/api/requests/{request_id}/reject")
+def reject_request(request_id: int) -> dict:
+    return _set_request(request_id, "rejected", "pending")
+
+
+@app.post("/api/requests/{request_id}/working")
+def start_request(request_id: int) -> dict:
+    return _set_request(request_id, "working", "approved")
+
+
+@app.post("/api/requests/{request_id}/retry")
+def retry_request(request_id: int) -> dict:
+    """The backend agent was interrupted; queue the approved request again."""
+    return _set_request(request_id, "approved", "working")
+
+
+@app.post("/api/requests/{request_id}/done")
+def finish_request(request_id: int, body: RequestDone) -> dict:
+    return _set_request(request_id, "done", "working", body.version)
 
 
 # ---------------------------------------------------------------- feed
@@ -426,6 +596,7 @@ def reset() -> dict:
         conn.execute("DELETE FROM messages")
         conn.execute("DELETE FROM tasks")
         conn.execute("DELETE FROM agents")
+        conn.execute("DELETE FROM requests")
         conn.execute("DELETE FROM sqlite_sequence")
     init_db()
     return {"ok": True}

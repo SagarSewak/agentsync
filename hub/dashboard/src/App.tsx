@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { getJSON, timeAgo, type Change, type Contract, type ContractSummary } from './api'
+import { Approvals } from './Approvals'
 import { Feed, type Preset } from './Feed'
 import { JsonDiff } from './JsonDiff'
 
@@ -11,6 +12,16 @@ const PRESETS: Preset[] = [
     agent: 'backend',
     label: 'Scenario 1: rename amount',
     text: 'Rename the expense field amount to amount_inr so the currency is explicit.',
+  },
+  {
+    agent: 'backend',
+    label: 'Scenario 2: add paging',
+    text: 'Add paging to GET /expenses: optional limit (default 5) and offset query parameters, so the frontend can load expenses a page at a time with a "Load more" button.',
+  },
+  {
+    agent: 'frontend',
+    label: 'Scenario 3: ask for category',
+    text: 'Show a category for each expense (Food, Travel, Bills or Other): a Category column in the table and a dropdown labelled Category in the add form.',
   },
 ]
 
@@ -173,6 +184,7 @@ export default function App() {
         {selected !== null ? <VersionDetail key={selected} version={selected} /> : <section className="detail" />}
         <Feed presets={PRESETS} />
       </div>
+      <Approvals />
     </div>
   )
 }

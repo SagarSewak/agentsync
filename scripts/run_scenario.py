@@ -30,16 +30,31 @@ def reset() -> None:
     time.sleep(4)  # let uvicorn reload and Vite pick up the restored files
 
 
-def wait_until_settled(timeout: float) -> str:
+def decide(decision: str) -> None:
+    """Play the backend developer: answer whatever waits (after a pause the audience can see)."""
+    for p in HUB.get("/api/proposals", params={"status": "pending"}).json():
+        time.sleep(3)
+        HUB.post(f"/api/proposals/{p['id']}/{decision}")
+        print(f"  {decision.rstrip('e')}ed proposal #{p['id']}")
+    for r in HUB.get("/api/requests", params={"status": "pending"}).json():
+        time.sleep(3)
+        HUB.post(f"/api/requests/{r['id']}/{decision}")
+        print(f"  {decision.rstrip('e')}ed request #{r['id']}")
+
+
+def wait_until_settled(timeout: float, decision: str | None = "approve") -> str:
     """Wait for every agent task to finish and the frontend to catch up."""
     start = time.time()
     quiet_since = None
     while time.time() - start < timeout:
+        if decision:
+            decide(decision)
         tasks = HUB.get("/api/tasks").json()
         busy_tasks = [t for t in tasks if t["status"] in ("open", "working")]
         pending = [p for p in HUB.get("/api/proposals").json() if p["status"] == "pending"]
         res = HUB.get("/api/requests")
-        requests = [r for r in res.json() if r["status"] in ("pending", "approved")] if res.status_code == 200 else []
+        requests = [r for r in res.json() if r["status"] in ("pending", "approved", "working")] \
+            if res.status_code == 200 else []
         latest = HUB.get("/api/contracts/latest").json()["version"]
         agents = {a["name"]: a for a in HUB.get("/api/agents").json()}
         front = agents.get("frontend", {})
@@ -73,6 +88,9 @@ def main() -> int:
     parser.add_argument("--no-reset", action="store_true")
     parser.add_argument("--timeout", type=float, default=900)
     parser.add_argument("--mode", default="agentsync", help="label stored with the result")
+    parser.add_argument("--manual", action="store_true", help="wait for a human to approve on the dashboard")
+    parser.add_argument("--reject", action="store_true",
+                        help="reject everything, then check that nothing changed on either side")
     args = parser.parse_args()
 
     scenario = SCENARIOS[args.scenario]
@@ -84,7 +102,18 @@ def main() -> int:
     for task in scenario["tasks"]:
         HUB.post("/api/tasks", json=task)
         print(f"  task -> {task['agent']} agent: {task['text']}")
-    status = wait_until_settled(args.timeout)
+    decision = None if args.manual else "reject" if args.reject else "approve"
+    status = wait_until_settled(args.timeout, decision)
+    if args.reject:
+        latest = HUB.get("/api/contracts/latest").json()["version"]
+        same = all(
+            (ROOT / "demo" / "baseline" / rel).read_text() == (ROOT / rel).read_text()
+            for rel in ["backend/main.py", "frontend/src/App.tsx", "frontend/src/api/schema.d.ts"]
+        )
+        print(f"After rejecting: contract v{latest}, code unchanged on both sides: {same}")
+        if latest != 1 or not same:
+            print("Scenario (rejected): FAIL")
+            return 1
     seconds = round(time.time() - started)
     print(f"Agents finished: {status} after {seconds}s. Running the browser test...")
     passed = run_test(args.scenario)

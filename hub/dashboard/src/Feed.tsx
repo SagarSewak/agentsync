@@ -36,7 +36,7 @@ function MessageRow({ m }: { m: Message }) {
   const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
   if (m.sender === 'hub') {
-    const tone = m.kind === 'stale' || m.kind === 'rejected' ? 'amber' : m.data.breaking ? 'red' : 'green'
+    const tone = ['stale', 'rejected', 'approval'].includes(m.kind) ? 'amber' : m.data.breaking ? 'red' : 'green'
     return (
       <li className={`msg center ${tone}`} data-kind={m.kind}>
         <span className="hub-note">{render(m.text)}</span>
@@ -100,13 +100,13 @@ export function Feed({ presets }: { presets: Preset[] }) {
           const all = await getJSON<Message[]>('/api/messages?after=0')
           if (all.length === 0 || all[all.length - 1].id < lastId.current) {
             lastId.current = 0
-            if (alive) setMessages(all)
+            if (alive) setMessages(all.filter((m) => m.kind !== 'usage'))
             if (all.length) lastId.current = all[all.length - 1].id
           }
         }
         if (fresh.length && alive) {
           lastId.current = fresh[fresh.length - 1].id
-          setMessages((prev) => [...prev, ...fresh])
+          setMessages((prev) => [...prev, ...fresh.filter((m) => m.kind !== 'usage')])
         }
         const rows = await getJSON<AgentRow[]>('/api/agents')
         if (alive) setAgents(rows)

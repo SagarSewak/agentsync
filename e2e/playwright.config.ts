@@ -6,6 +6,7 @@ export default defineConfig({
   timeout: 30_000,
   expect: { timeout: 8_000 },
   reporter: [['list']],
+  workers: 1,
   use: {
     baseURL: process.env.APP_URL ?? 'http://localhost:5173',
     trace: 'retain-on-failure',

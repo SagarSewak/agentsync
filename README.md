@@ -94,3 +94,38 @@ Run it unattended and check it with the browser test:
 ```
 
 `./dev.sh --no-agents` runs stage 1 and 2 behaviour on this tag.
+
+### stage-4: frontend requests, approval pop-up, scenarios 2 and 3
+
+```bash
+./dev.sh
+```
+
+Breaking proposals now wait for the backend developer: a pop-up on the
+dashboard shows the breaking changes with **Approve** and **Reject**. If you
+reject, the backend agent puts `main.py` back and the contract stays as it
+was. The frontend agent can also ask the backend for things it needs; the
+request shows in the same pop-up, and once approved the backend agent adds
+it.
+
+The dashboard has one button per scenario:
+
+| Scenario | Who starts it | What happens |
+| --- | --- | --- |
+| 1 rename `amount` to `amount_inr` | backend developer | breaking: pop-up, approve, frontend fixes itself |
+| 2 add paging (`limit`, `offset`) | backend developer | safe: goes straight through, frontend adds "Load more" |
+| 3 category column and dropdown | frontend developer | frontend agent requests `category`, backend developer approves, backend agent adds it, frontend builds the column and dropdown |
+
+Unattended, each with its Playwright test (the runner plays the backend
+developer and approves after 3 seconds):
+
+```bash
+.venv/bin/python scripts/run_scenario.py 1
+.venv/bin/python scripts/run_scenario.py 2
+.venv/bin/python scripts/run_scenario.py 3
+.venv/bin/python scripts/run_scenario.py 1 --reject   # reject: nothing changes on either side
+.venv/bin/python scripts/run_scenario.py 3 --manual   # you click Approve on the dashboard
+```
+
+If Claude's usage limit is reached, an agent says so once in the chat and
+pauses for 5 minutes (`AGENTSYNC_LIMIT_PAUSE` seconds) before trying again.

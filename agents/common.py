@@ -32,6 +32,18 @@ STATE_DIR = ROOT / ".agentsync"
 FILE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"]
 
 
+class UsageLimit(Exception):
+    """Claude's usage or rate limit is reached; wait instead of retrying in a loop."""
+
+
+PAUSE_ON_LIMIT = int(os.environ.get("AGENTSYNC_LIMIT_PAUSE", "300"))
+
+
+def is_limit(text: str) -> bool:
+    t = text.lower()
+    return ("limit" in t and "reset" in t) or "rate limit" in t or "usage limit" in t or "overloaded" in t
+
+
 def log(name: str, text: str) -> None:
     print(f"[{name}] {text}", flush=True)
 
@@ -125,20 +137,41 @@ async def run_claude(
         max_turns=max_turns,
     )
     result: ResultMessage | None = None
-    async for message in query(prompt=prompt, options=options):
-        if isinstance(message, AssistantMessage):
-            for block in message.content:
-                if isinstance(block, TextBlock) and block.text.strip():
-                    hub.say(block.text.strip())
-                elif isinstance(block, ToolUseBlock):
-                    line = describe_tool_use(block, cwd)
-                    if line:
-                        hub.say(line, kind="action")
-        elif isinstance(message, ResultMessage):
-            result = message
-            cost = f"${message.total_cost_usd:.2f}" if message.total_cost_usd else "n/a"
-            log(hub.name, f"session done: {message.subtype}, turns={message.num_turns}, cost={cost}")
+    try:
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, TextBlock) and block.text.strip():
+                        if is_limit(block.text) and len(block.text) < 200:
+                            raise UsageLimit(block.text.strip())
+                        hub.say(block.text.strip())
+                    elif isinstance(block, ToolUseBlock):
+                        line = describe_tool_use(block, cwd)
+                        if line:
+                            hub.say(line, kind="action")
+            elif isinstance(message, ResultMessage):
+                result = message
+                cost = message.total_cost_usd or 0.0
+                # Hidden from the chat; the scoreboard adds these up.
+                hub.post("/api/messages", {"sender": hub.name, "kind": "usage",
+                                           "text": f"${cost:.2f}", "data": {"cost": cost}})
+                log(hub.name, f"session done: {message.subtype}, turns={message.num_turns}, cost=${cost:.2f}")
+    except UsageLimit:
+        raise
+    except Exception as err:
+        if is_limit(str(err)):
+            raise UsageLimit(str(err)) from err
+        raise
     return result
+
+
+async def pause_for_limit(hub: Hub, err: UsageLimit) -> None:
+    """Say it once, then wait before trying again."""
+    hub.say(f"Claude's usage limit is reached ({err}). I'll pause and try again in "
+            f"{PAUSE_ON_LIMIT // 60} minutes.", kind="error")
+    hub.status("paused", "usage limit reached")
+    import anyio
+    await anyio.sleep(PAUSE_ON_LIMIT)
 
 
 def text_result(text: str, error: bool = False) -> dict:

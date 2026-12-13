@@ -17,12 +17,15 @@ import anyio
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import HUB_URL, ROOT, Hub, log, read_state, run_claude, text_result, write_state  # noqa: E402
+from common import (  # noqa: E402
+    HUB_URL, ROOT, Hub, UsageLimit, log, pause_for_limit, read_state, run_claude, text_result, write_state,
+)  # noqa: E402
 
 NAME = "frontend"
 FRONTEND = ROOT / "frontend"
 POLL_SECONDS = 2
 MAX_FIX_ROUNDS = 3
+TOOLS = ["typecheck", "request_backend_change"]
 
 SYSTEM = """You are the frontend developer's coding agent in AgentSync.
 The frontend is a React + Vite + TypeScript expense tracker; your working
@@ -33,6 +36,12 @@ src/api/contract-version.ts. Read the types from it instead.
 The app talks to the backend only through src/api/client.ts. Keep the
 existing look and the existing data-testid attributes, and keep the
 "Add expense" form working.
+
+If your developer asks for something the API does not provide yet (a field
+or endpoint missing from schema.d.ts), do not fake it and do not invent
+fields: call request_backend_change with exactly what you need and why, then
+stop. The backend developer decides; if they agree you will get a new
+contract version and then build the UI.
 
 When the contract changes you get the list of changes and the tsc output.
 Fix every error tsc reports, then use anything new the change offers if the
@@ -79,9 +88,12 @@ class FrontendAgent:
         self.version: int = state.get("version", 1)
         self.failed: int | None = state.get("failed")
         self.epoch: str | None = None  # when the hub's v1 was made; changes on a hub reset
+        # Developer asks parked until the backend delivers what we requested.
+        self.waiting: list[dict] = state.get("waiting", [])
+        self.requested: int | None = None
 
     def save(self) -> None:
-        write_state(NAME, {"version": self.version, "failed": self.failed})
+        write_state(NAME, {"version": self.version, "failed": self.failed, "waiting": self.waiting})
 
     # ------------------------------------------------------------ tools for Claude
 
@@ -94,7 +106,24 @@ class FrontendAgent:
             hub.say("tsc passes." if ok else f"tsc: {error_summary(output)}", kind="check", ok=ok)
             return text_result("tsc passes with no errors." if ok else output[:6000])
 
-        return create_sdk_mcp_server(name="agentsync", tools=[typecheck_tool])
+        agent = self
+
+        @tool(
+            "request_backend_change",
+            "Ask the backend for a field or endpoint the frontend needs. The backend developer approves it first.",
+            {"what": str, "why": str},
+        )
+        async def request_backend_change(args: dict) -> dict:
+            res = hub.post("/api/requests", {"author": NAME, "text": args["what"], "why": args["why"]})
+            if res.status_code >= 400:
+                return text_result(f"The hub refused the request: {res.text}", error=True)
+            agent.requested = res.json()["id"]
+            return text_result(
+                f"Sent as request #{agent.requested}. Stop here; you will get a contract notice if the "
+                "backend adds it."
+            )
+
+        return create_sdk_mcp_server(name="agentsync", tools=[typecheck_tool, request_backend_change])
 
     # ------------------------------------------------------------ sync to a new contract
 
@@ -124,20 +153,57 @@ class FrontendAgent:
             + "Update the frontend so it matches the new contract and uses anything new the "
             "backend's reason calls for. Finish with typecheck passing. If nothing needs to change, say so."
         )
+        delivered = self.delivered_asks(version)
+        if delivered:
+            prompt += (
+                "\n\nEarlier your developer asked for the following, and you requested backend support. "
+                "Check whether this contract now provides it, and if so build it now:\n"
+                + "\n".join(f"- {w['task']}" for w in delivered)
+            )
         for _ in range(MAX_FIX_ROUNDS):
-            await run_claude(hub, prompt=prompt, system=SYSTEM, cwd=FRONTEND,
-                             mcp_server=self.build_tools(), mcp_tools=["typecheck"])
+            try:
+                await run_claude(hub, prompt=prompt, system=SYSTEM, cwd=FRONTEND,
+                                 mcp_server=self.build_tools(), mcp_tools=TOOLS)
+            except UsageLimit:
+                raise  # the loop pauses and retries this version later
+            except Exception as err:
+                hub.say(f"My Claude session failed: {err}", kind="error")
             ok, output = typecheck()
             if ok:
                 break
             prompt = f"tsc still fails:\n{output[:6000]}\nFix these errors."
 
         if ok:
+            self.waiting = [w for w in self.waiting if w not in delivered]
             self.version, self.failed = version, None
             hub.say(f"Frontend matches contract v{version} and tsc passes.", kind="done", version=version)
         else:
             self.failed = version
             hub.say(f"I could not make tsc pass for v{version}; a human needs to look.", kind="error")
+        self.save()
+
+    def delivered_asks(self, version: int) -> list[dict]:
+        """Parked asks whose backend request is now done in this version or earlier."""
+        out = []
+        for ask in self.waiting:
+            req = next((r for r in self.hub.get("/api/requests") if r["id"] == ask["request_id"]), None)
+            if req and req["status"] == "done" and (req["version"] or 0) <= version:
+                out.append(ask)
+        return out
+
+    def drop_rejected(self) -> None:
+        if not self.waiting:
+            return
+        statuses = {r["id"]: r["status"] for r in self.hub.get("/api/requests")}
+        for ask in list(self.waiting):
+            status = statuses.get(ask["request_id"])
+            if status in ("rejected", None):
+                self.waiting.remove(ask)
+                if status == "rejected":
+                    self.hub.say(
+                        f"The backend said no to request #{ask['request_id']}, so I can't build: {ask['task']}",
+                        kind="status",
+                    )
         self.save()
 
     # ------------------------------------------------------------ tasks from the frontend developer
@@ -147,10 +213,19 @@ class FrontendAgent:
         hub.task_status(task["id"], "working")
         hub.status("working", task["text"], self.version)
         prompt = f"Your developer asks: {task['text']}\nFinish with typecheck passing."
+        self.requested = None
         try:
             await run_claude(hub, prompt=prompt, system=SYSTEM, cwd=FRONTEND,
-                             mcp_server=self.build_tools(), mcp_tools=["typecheck"])
+                             mcp_server=self.build_tools(), mcp_tools=TOOLS)
+            if self.requested:
+                self.waiting.append({"request_id": self.requested, "task": task["text"]})
+                self.save()
+                hub.say(f"Waiting for the backend to add what I asked for in request #{self.requested}.",
+                        kind="status")
             hub.task_status(task["id"], "done")
+        except UsageLimit:
+            hub.task_status(task["id"], "open")  # try again after the pause
+            raise
         except Exception as err:
             hub.say(f"I hit an error and stopped: {err}", kind="error")
             hub.task_status(task["id"], "failed")
@@ -163,7 +238,7 @@ class FrontendAgent:
                 epoch = hub.get("/api/contracts/1")["created_at"]
                 if self.epoch and epoch != self.epoch:
                     log(NAME, "hub was reset: back to v1")
-                    self.version, self.failed = 1, None
+                    self.version, self.failed, self.waiting = 1, None, []
                     self.save()
                 self.epoch = epoch
                 latest = hub.latest()
@@ -171,7 +246,10 @@ class FrontendAgent:
                     await self.sync(hub.get(f"/api/contracts/{latest['version']}/since/{self.version}"))
                 for task in hub.open_tasks():
                     await self.handle_task(task)
+                self.drop_rejected()
                 hub.status("idle", f"in sync with v{self.version}", self.version)
+            except UsageLimit as err:
+                await pause_for_limit(hub, err)
             except Exception as err:
                 log(NAME, f"waiting for hub: {err}")
             await anyio.sleep(POLL_SECONDS)
