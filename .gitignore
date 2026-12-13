@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.logs/
+hub/contracts/current.json
+hub/*.db
+hub/*.db-*
+e2e/test-results/
+e2e/playwright-report/
+.agentsync/
+.DS_Store
